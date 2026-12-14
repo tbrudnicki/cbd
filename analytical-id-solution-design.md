@@ -22,15 +22,33 @@ Customer Management Service exposes a new endpoint that takes a **device ID** an
 
 # 2. Architecture
 
-## C2 diagram container diagram
+## 2.1 C2 diagram container diagram
 
 _(TBD)_
 
-## Sequence diagram — Get Analytical ID without JWT (pre-login onboarding init)
+## 2.2 Scenario coverage
+
+Every scenario from `scenarios.md`, mapped to the `analyticalId` outcome it produces and the sequence diagram that addresses it.
+
+| # | Scenario | `analyticalId` outcome | Section |
+|---|---|---|---|
+| 1 | Onboarding started, no entry for `deviceId` | `RETURN_NEW` | 2.3 |
+| 2 | Onboarding started, entry with `deviceId` exists, not associated with `ping_username` | `RETURN_EXISTING` | 2.3 |
+| 3 | Onboarding started, entry with `deviceId` exists, already associated with `ping_username` | `REJECTED` (`401` — caller must re-authenticate and retry via 2.4) | 2.3 |
+| 4 | Onboarding user drops onboarding before `ping_username` creation, returns with a new `deviceId` | `RETURN_NEW` | 2.3 |
+| 5 | Onboarding user logs in with credentials (onboarding already completed) | `RETURN_EXISTING` | 2.4 |
+| 6 | Onboarding user logs in from a different `deviceId` (mismatch is expected/acceptable — Decision 2) | `RETURN_EXISTING` | 2.4 |
+| 7a | Team member logs in for the first time (no entry yet for `pingUsername`) | `RETURN_NEW` | 2.4 (see also 2.9) |
+| 7b | User (owner or team member) logs in again (entry already exists for `pingUsername`) | `RETURN_EXISTING` | 2.4 |
+
+**Assumptions flagged for confirmation:**
+- Scenario 3 doesn't actually mint or return an `analyticalId` — the no-JWT endpoint rejects it outright (`401`) rather than returning `RETURN_NEW`/`RETURN_EXISTING`; the caller is expected to re-authenticate and retry through the JWT endpoint (2.4), which then resolves to `RETURN_EXISTING`.
+
+## 2.3 Sequence diagram — Get Analytical ID without JWT (pre-login onboarding init)
 
 Draft of the decide-emit-or-return flow — error/race handling still open, see Decision 31.
 
-`POST /v1/analytical-id` is a single endpoint; this section covers the call made before the caller is authenticated — `deviceId` only, no JWT yet. This is owner/pre-login-onboarding specific: `deviceId` is the only identity available, so it drives the lookup directly. Team members have no anonymous, device-first phase, so their client never makes this call — see "Get Analytical ID with JWT" below for the same endpoint called with a JWT. A successful call here is followed by the three onboarding-linking diagrams that follow.
+`POST /v1/analytical-id` is a single endpoint; this section covers the call made before the caller is authenticated — `deviceId` only, no JWT yet. This is owner/pre-login-onboarding specific: `deviceId` is the only identity available, so it drives the lookup directly. Team members have no anonymous, device-first phase, so their client never makes this call — see "Get Analytical ID with JWT" directly below for the same endpoint called with a JWT. A successful call here is followed, once the caller later authenticates, by the three onboarding-linking diagrams further below.
 
 ::: mermaid
 sequenceDiagram
@@ -60,7 +78,56 @@ else not linked (anonymous)
 end
 :::
 
-## Sequence diagram — Linking leadId
+## 2.4 Sequence diagram — Get Analytical ID with JWT (logged in)
+
+The same `POST /v1/analytical-id` endpoint, called once the caller is authenticated — owner or team member. `deviceId` is still sent (the client always has one) but only stored for audit; the lookup itself uses `pingUsername` from the JWT claim, via `AnalyticalIdLookup` — so it doesn't matter whether the row belongs to an owner still mid-onboarding, a promoted owner, or a team member. This call can happen any time after login — first team-member login, a returning owner reopening the app, and so on — independent of the onboarding-linking flow described in the sections below.
+
+::: mermaid
+sequenceDiagram
+autonumber
+participant front as UP By CBD
+participant backend as Customer Mgmt Service
+participant store as Customer Mgmt Service DB
+participant ent as Entitlement Service
+participant moe as MoEngage
+participant kv as Azure Key Vault
+
+front ->> backend: POST /v1/analytical-id { deviceId, JWT }<br>(logged in — owner or team member)
+
+note over backend: JWT validity/signature already<br>checked upstream (IPIM) — not this service's concern
+note over store: lookup queries AnalyticalIdLookup —<br>a view unioning Staging ∪ Final (see Decision 3)
+
+backend ->> backend: pingUsername, companyRim, personalRim<br>= extract claims from JWT (personalRim empty for team member)
+backend ->> store: lookup analyticalId by pingUsername
+alt found
+    store -->> backend: analyticalId
+    backend -->> front: 200 { analyticalId, isNew: false }
+else not found
+    note over backend: no Staging detour needed — JWT already carries<br>companyRim (NOT NULL) and personalRim (see Decision 17)
+    backend ->> backend: generate new analyticalId
+
+    note over backend: sourcing firstName/email for the new profile — see Decision 24
+    backend ->> ent: GET /v1/team-members?companyRim={companyRim}<br>(exact contract TBD)
+    ent -->> backend: team members list
+    backend ->> backend: find entry where pingUsername == JWT's pingUsername<br>→ firstName, email
+
+    note over backend: encryption key cached in-process since first fetch<br>(see Decision 12) — Key Vault call only on cache miss
+    backend ->> kv: get encryption key
+    kv -->> backend: key material
+    backend ->> backend: companyRimEncrypted = encrypt(companyRim, key)<br>personalRimEncrypted = encrypt(personalRim, key) if present<br>pingUsernameEncrypted = encrypt(pingUsername, key)<br>emailEncrypted = encrypt(email, key) [deterministic]
+    backend ->> backend: companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted if personalRim present<br>(not stored — see Decision 20)
+
+    backend ->> store: INSERT INTO AnalyticalIdFinal (pingUsername, pingUsernameEncrypted, deviceId,<br>companyRim, companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, email, emailEncrypted, analyticalId)
+    store -->> backend: ack
+
+    backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPingIdentifier, companyPersonalIdentifier,<br>u_fn: firstName, emailEncrypted } }<br>(companyPersonalIdentifier omitted for a team member)
+    moe -->> backend: 200 { status: "success" }
+
+    backend -->> front: 201 { analyticalId, isNew: true }
+end
+:::
+
+## 2.5 Sequence diagram — Linking leadId
 
 Phone number verification during onboarding: once OTP is validated and a lead is created in OPCRM, Onboarding Service links that `leadId` to the `analyticalId` already established in the previous section.
 
@@ -106,7 +173,7 @@ end
 ONB -->> front : Step Response
 :::
 
-## Sequence diagram — Linking ping profile
+## 2.6 Sequence diagram — Linking ping profile
 
 Ping Profile creation: once the mobile app creates a Ping username, Onboarding Service links it to the `analyticalId`, giving the Staging row its `pingUsername`.
 
@@ -146,7 +213,7 @@ end
 ONB -->> front : Step Response
 :::
 
-## Sequence diagram — Linking company details
+## 2.7 Sequence diagram — Linking company details
 
 Company creation: once Open Text has created the company in Phoenix, uploaded documents to EDMS, updated OPCRM, promoted the Ping role from ONBOARDING to OWNER, and updated Intuition, it links `companyRim`/`personalRim` to the `analyticalId` — promoting the Staging row to `AnalyticalIdFinal`.
 
@@ -204,56 +271,7 @@ else found in Staging
 end
 :::
 
-## Sequence diagram — Get Analytical ID with JWT (logged in)
-
-The same `POST /v1/analytical-id` endpoint, called once the caller is authenticated — owner or team member. `deviceId` is still sent (the client always has one) but only stored for audit; the lookup itself uses `pingUsername` from the JWT claim, via `AnalyticalIdLookup` — so it doesn't matter whether the row belongs to an owner still mid-onboarding, a promoted owner, or a team member. This call can happen any time after login — first team-member login, a returning owner reopening the app, and so on — independent of the onboarding flow in the previous section.
-
-::: mermaid
-sequenceDiagram
-autonumber
-participant front as UP By CBD
-participant backend as Customer Mgmt Service
-participant store as Customer Mgmt Service DB
-participant ent as Entitlement Service
-participant moe as MoEngage
-participant kv as Azure Key Vault
-
-front ->> backend: POST /v1/analytical-id { deviceId, JWT }<br>(logged in — owner or team member)
-
-note over backend: JWT validity/signature already<br>checked upstream (IPIM) — not this service's concern
-note over store: lookup queries AnalyticalIdLookup —<br>a view unioning Staging ∪ Final (see Decision 3)
-
-backend ->> backend: pingUsername, companyRim, personalRim<br>= extract claims from JWT (personalRim empty for team member)
-backend ->> store: lookup analyticalId by pingUsername
-alt found
-    store -->> backend: analyticalId
-    backend -->> front: 200 { analyticalId, isNew: false }
-else not found
-    note over backend: no Staging detour needed — JWT already carries<br>companyRim (NOT NULL) and personalRim (see Decision 17)
-    backend ->> backend: generate new analyticalId
-
-    note over backend: sourcing firstName/email for the new profile — see Decision 24
-    backend ->> ent: GET /v1/team-members?companyRim={companyRim}<br>(exact contract TBD)
-    ent -->> backend: team members list
-    backend ->> backend: find entry where pingUsername == JWT's pingUsername<br>→ firstName, email
-
-    note over backend: encryption key cached in-process since first fetch<br>(see Decision 12) — Key Vault call only on cache miss
-    backend ->> kv: get encryption key
-    kv -->> backend: key material
-    backend ->> backend: companyRimEncrypted = encrypt(companyRim, key)<br>personalRimEncrypted = encrypt(personalRim, key) if present<br>pingUsernameEncrypted = encrypt(pingUsername, key)<br>emailEncrypted = encrypt(email, key) [deterministic]
-    backend ->> backend: companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted if personalRim present<br>(not stored — see Decision 20)
-
-    backend ->> store: INSERT INTO AnalyticalIdFinal (pingUsername, pingUsernameEncrypted, deviceId,<br>companyRim, companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, email, emailEncrypted, analyticalId)
-    store -->> backend: ack
-
-    backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPingIdentifier, companyPersonalIdentifier,<br>u_fn: firstName, emailEncrypted } }<br>(companyPersonalIdentifier omitted for a team member)
-    moe -->> backend: 200 { status: "success" }
-
-    backend -->> front: 201 { analyticalId, isNew: true }
-end
-:::
-
-## Sequence diagram — Failed onboarding cleanup
+## 2.8 Sequence diagram — Failed onboarding cleanup
 
 Draft of the cleanup flow: when onboarding fails after a lead already exists, Open Text notifies Customer Mgmt Service by `leadId`. The local analyticalId entry is marked failed (not deleted, for audit); the MoEngage profile is hard-deleted via the Delete Users API.
 
@@ -292,65 +310,20 @@ else found in Staging
 end
 :::
 
-## Team member Analytical ID (no dedicated flow)
+## 2.9 Team member Analytical ID (no dedicated flow)
 
 There is no `POST /v1/analytical-id/team-member` generation or retrieval call. Entitlement Service creates the Ping Profile and stores team member details in its own store at invite acceptance, without calling Customer Mgmt Service — there's nothing to establish there yet.
 
 A team member's `analyticalId` is created the first time they log in, via the shared `POST /v1/analytical-id { [JWT] }` endpoint's JWT branch (Decision 17): `pingUsername` isn't found → generate directly into `AnalyticalIdFinal`, sourcing `firstName`/`email` from Entitlement Service (Decision 24) and pushing `companyRimEncrypted`/`companyPingIdentifier` only, never `companyPersonalIdentifier` (Decision 14/20) → `201`. Every later login is a plain hit → `200`. See Decisions 17/18 for why one generation path covers both roles.
 
-## Sequence diagram — Migrate existing customer to Analytical ID
+## 2.10 Migrating existing customers — approach
 
-A customer who predates this feature already has a MoEngage profile, keyed by whatever identifier Customer Mgmt Service used before `analyticalId` existed — `"company_rim:{companyRim}"` for every such customer confirmed so far (see § 5, item 27). This diagram covers moving that profile's history onto the new `analyticalId` profile, once, per existing customer — see § 5 for the full rationale and Decisions.
+A customer who predates this feature already has a MoEngage profile, keyed by whatever identifier Customer Mgmt Service used before `analyticalId` existed — `"company_rim:{companyRim}"` for every such customer confirmed so far (see § 5, item 27). Rather than a dedicated sequence diagram, the approach is a two-step **seed-then-switch** merge, reusing the two identifiers Decision 20 already activates (`companyPingIdentifier`, `companyPersonalIdentifier`):
 
-::: mermaid
-sequenceDiagram
-autonumber
-participant job as Migration Job (one-time batch)
-participant store as Customer Mgmt Service DB
-participant kv as Azure Key Vault
-participant moe as MoEngage
+1. **Seed** (one-time batch job, ahead of cutover — Decision 29): write `companyPingIdentifier`/`companyPersonalIdentifier` onto the customer's *old* MoEngage profile, addressed by its legacy `customer_id`. This resolves to a single existing profile, so MoEngage treats it as a plain attribute update — no merge evaluated yet.
+2. **Switch** (no new code needed — reuses the already-designed push from Decision 17/20): the first time that customer's `analyticalId` profile is pushed (JWT-branch generation or `link-company-details` promotion), it carries the same identifier values. MoEngage's Cross-Profile Identifier Matching then fires automatically, merging the old profile's full history onto the new `analyticalId` profile — no dedicated migration API call on MoEngage's side.
 
-note over job: Runs once per existing customer, ahead of cutover — § 5, Decision 29
-job ->> store: read existing customer<br>(companyRim, personalRim/pingUsername,<br>legacy MoEngage customer_id = "company_rim:{companyRim}")
-store -->> job: row
-
-note over job: encryption key cached in-process since first fetch<br>(same as Decision 12) — Key Vault call only on cache miss
-job ->> kv: get encryption key
-kv -->> job: key material
-job ->> job: companyRimEncrypted/personalRimEncrypted/pingUsernameEncrypted<br>= encrypt(...) [deterministic — Decision 7]<br>companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted<br>(owner only — Decision 14)
-
-note over job,moe: Step 1 — Seed: write the identifier onto the OLD profile via its OLD customer_id.<br>Resolves to a single existing profile — a Partial Identifier Payload, no merge evaluated yet (§ 5, Decision 28)
-job ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: "company_rim:{companyRim}",<br>attributes: { companyPingIdentifier, companyPersonalIdentifier } }
-moe -->> job: 200 { status: "success" }
-
-note over job: analyticalId for this customer is minted exactly as in<br>"Get Analytical ID with JWT" / Linking company details above — not repeated here
-
-note over job,moe: Step 2 — Switch: the already-designed push for the NEW analyticalId (Decision 17/20),<br>same identifier values — now matching the seeded old profile
-job ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyPingIdentifier, companyPersonalIdentifier, ... } }
-note over moe: Cross-Profile Identifier Matching fires automatically —<br>old profile's full event history merges into this request (§ 5, Decision 26)
-moe -->> job: 200 { status: "success" }
-:::
-
-### Profile retention rules — which profile survives the merge
-
-Step 2's merge is not symmetric: MoEngage always designates one of the two merging profiles as the **retained** profile (keeps its `customer_id`, becomes the one everything lands on) and the other as the **merged** profile (its full event history and attributes transfer over, then it is deleted). Which one survives is controlled by the workspace's **Profile Retention Rules** — **Settings > Data > Identity Resolution > Merge settings** — evaluated in order:
-
-1. **Rule 1 (optional, attribute-based, empty by default).** Pick any user property. If only one of the two profiles has a value for it, that profile is retained outright and Rule 2 is never consulted. If both profiles have a value for it — even the same value — Rule 1 ties and Rule 2 decides instead.
-2. **Rule 2 (tiebreaker, default *Latest Last Seen*).** Whichever profile has the more recent "last seen" activity is retained.
-3. **Attribute rules (up to five, independent of Rule 1/2).** Per-attribute merge behavior for specific custom attributes that should combine rather than have one side simply win or lose — e.g. *Sum of values* (used by LTV out of the box). Not relevant to any attribute this document pushes (§ 4) — none of them are configured to combine, so Rule 1/2 retention alone decides all of them.
-
-The identifier that *triggers* this merge — `companyPingIdentifier`/`companyPersonalIdentifier` (Decision 20) — can never usefully serve as the Rule 1 attribute: both merging profiles share that exact value by definition (that's why they merged), so Rule 1 on it always ties and falls straight through to Rule 2.
-
-**Worked example, using this diagram's own Seed/Switch payloads:**
-
-| | Old profile (Step 1 — Seed, autonumber 7) | New profile (Step 2 — Switch, autonumber 9) |
-|---|---|---|
-| `customer_id` | `"company_rim:{companyRim}"` | `analyticalId` |
-| `companyPingIdentifier` / `companyPersonalIdentifier` | present (just written by Seed) | present (same value) — this is what triggers the merge |
-| Other attributes (`emailEncrypted`, `u_fn`, consent fields, years of event history) | present | present — same values, just re-sent |
-| Last seen | older — Seed runs once, ahead of cutover (Decision 29) | newer — Switch's push happens at/after cutover |
-
-With no Rule 1 configured and the default Rule 2 (*Latest Last Seen*), the **Switch request wins**: its `customer_id` (`analyticalId`) becomes the surviving profile's identity, the old profile's full event history transfers onto it, and `"company_rim:{companyRim}"` is retired — exactly what Decision 28/542 assumes. This is also exactly the assumption Decision 30 flags as unverified: if the workspace's Merge settings were ever customized — a Rule 1 attribute added where the *old* profile happens to hold the only value, or the Rule 2 tiebreaker changed away from *Latest Last Seen* — the surviving profile could end up keyed by the legacy `company_rim:{companyRim}` id instead of `analyticalId`, silently breaking every later lookup/push in this document that assumes `analyticalId` is the live `customer_id`.
+See § 5 for the full rationale, the profile retention rules that decide which profile survives the merge, and the open Decisions (26–30).
 
 # 3. Design & Implementation
 
@@ -472,7 +445,7 @@ _(link to swagger)_
 ## Decisions
 
 1. **Resolved: `deviceId` is not reinstall-stable, which only matters pre-login.** Once `pingUsername` exists, retrieval goes through the JWT branch (Decision 9/16) and never looks at `deviceId` again — a reinstall post-login has no effect. The open case: a reinstall **during** anonymous pre-login onboarding (before any `pingUsername` link) presents a new `deviceId`, orphaning the previous anonymous `AnalyticalIdStaging` row and minting a second one — losing whatever pre-login MoEngage tracking had accumulated on the first. Pre-login continuity stays best-effort; not resolved further here.
-2. **Open:** Decision 9 means `deviceId` and the JWT's `pingUsername` are never cross-checked against each other — `deviceId` is simply ignored whenever a JWT is present. Is silently ignoring a mismatched `deviceId` (e.g. a device already linked to a *different* `pingUsername` than the one in the JWT) acceptable, or should that specific combination be flagged/logged as a possible anomaly?
+2. **Resolved: a mismatch between `deviceId` and the JWT's `pingUsername` is acceptable — no cross-check, flagging, or logging needed.** `deviceId` is only crucial during the initial, pre-login stages of onboarding (Decision 9's no-JWT branch), where it's the sole identity available before any `pingUsername` link exists. Once a JWT is present, `pingUsername` is authoritative for identity and lookup; `deviceId` is stored only for audit and is correctly ignored for matching purposes (Decision 9). A device already linked to a different `pingUsername` than the one in the JWT (e.g. a shared or re-sold device, or simply a reinstall post-login) is expected and not treated as an anomaly.
 3. **Resolved: two physical tables — `AnalyticalIdStaging` and `AnalyticalIdFinal` — plus a read-only union view.** Motivation: owner onboarding fills in fields gradually (`deviceId` → `leadId` → `pingUsername` → `companyRim`), while a team member's row gets everything at once on creation. Splitting the model this way gives both paths the same complete-row shape.
    - **`AnalyticalIdStaging`** — owner-onboarding only, holds data collected before a company exists: `analyticalId` (PK), `deviceId`, `pingUsername`, `pingUsernameEncrypted`, `leadId`, `leadIdEncrypted`, the four consent fields, `status` (`IN_PROGRESS` | `ONBOARDING_FAILED`). Written by the no-JWT branch of `POST /v1/analytical-id`, `link-lead`, `link-ping-profile` — a row here never has `companyRim`, by definition. `pingUsernameEncrypted` is written by `link-ping-profile`, same transaction as the plain `pingUsername` (Decision 20).
    - **`AnalyticalIdFinal`** — the "real customer" table. `analyticalId` (PK), `companyRim`/`companyRimEncrypted` and `pingUsername`/`pingUsernameEncrypted` are **NOT NULL** — guaranteed present for every row regardless of how it got there. `deviceId`, `leadId`/`leadIdEncrypted`, `personalRim`/`personalRimEncrypted` stay nullable: populated for owner-origin rows (carried over at promotion, item 13), left `NULL` for team-member-origin rows (item 14). `firstName`/`email`/`emailEncrypted` (Decision 23/24) are intended NOT NULL under normal operation — both creation paths are expected to always supply them — but stay nullable pending Decision 24's open no-match question.
@@ -553,11 +526,32 @@ Every field this document ever pushes into a MoEngage customer profile, collecte
 
 # 5. Migration of Existing Customers
 
-Every customer who predates this feature already has a MoEngage profile under a different identifier — not `analyticalId`, since it didn't exist yet. This section covers connecting that existing profile's history to the new `analyticalId` profile, rather than starting each migrated customer's MoEngage history over. See the Sequence diagram — Migrate existing customer to Analytical ID above (§ 2) for the call sequence; this section covers the rationale and the Decisions behind it.
+Every customer who predates this feature already has a MoEngage profile under a different identifier — not `analyticalId`, since it didn't exist yet. This section covers connecting that existing profile's history to the new `analyticalId` profile, rather than starting each migrated customer's MoEngage history over. See § 2.10 for a summary of the seed-then-switch approach; this section covers the full rationale, the profile retention rules that decide the merge's outcome, and the Decisions behind it.
+
+### Profile retention rules — which profile survives the merge
+
+The Switch push's merge is not symmetric: MoEngage always designates one of the two merging profiles as the **retained** profile (keeps its `customer_id`, becomes the one everything lands on) and the other as the **merged** profile (its full event history and attributes transfer over, then it is deleted). Which one survives is controlled by the workspace's **Profile Retention Rules** — **Settings > Data > Identity Resolution > Merge settings** — evaluated in order:
+
+1. **Rule 1 (optional, attribute-based, empty by default).** Pick any user property. If only one of the two profiles has a value for it, that profile is retained outright and Rule 2 is never consulted. If both profiles have a value for it — even the same value — Rule 1 ties and Rule 2 decides instead.
+2. **Rule 2 (tiebreaker, default *Latest Last Seen*).** Whichever profile has the more recent "last seen" activity is retained.
+3. **Attribute rules (up to five, independent of Rule 1/2).** Per-attribute merge behavior for specific custom attributes that should combine rather than have one side simply win or lose — e.g. *Sum of values* (used by LTV out of the box). Not relevant to any attribute this document pushes (§ 4) — none of them are configured to combine, so Rule 1/2 retention alone decides all of them.
+
+The identifier that *triggers* this merge — `companyPingIdentifier`/`companyPersonalIdentifier` (Decision 20) — can never usefully serve as the Rule 1 attribute: both merging profiles share that exact value by definition (that's why they merged), so Rule 1 on it always ties and falls straight through to Rule 2.
+
+**Worked example, using the Seed/Switch calls described in § 2.10:**
+
+| | Old profile (Seed call) | New profile (Switch call) |
+|---|---|---|
+| `customer_id` | `"company_rim:{companyRim}"` | `analyticalId` |
+| `companyPingIdentifier` / `companyPersonalIdentifier` | present (just written by Seed) | present (same value) — this is what triggers the merge |
+| Other attributes (`emailEncrypted`, `u_fn`, consent fields, years of event history) | present | present — same values, just re-sent |
+| Last seen | older — Seed runs once, ahead of cutover (Decision 29) | newer — Switch's push happens at/after cutover |
+
+With no Rule 1 configured and the default Rule 2 (*Latest Last Seen*), the **Switch request wins**: its `customer_id` (`analyticalId`) becomes the surviving profile's identity, the old profile's full event history transfers onto it, and `"company_rim:{companyRim}"` is retired — exactly what Decision 28 assumes. This is also exactly the assumption Decision 30 flags as unverified: if the workspace's Merge settings were ever customized — a Rule 1 attribute added where the *old* profile happens to hold the only value, or the Rule 2 tiebreaker changed away from *Latest Last Seen* — the surviving profile could end up keyed by the legacy `company_rim:{companyRim}` id instead of `analyticalId`, silently breaking every later lookup/push in this document that assumes `analyticalId` is the live `customer_id`.
 
 26. **Resolved: migration uses MoEngage's Cross-Profile Identifier Matching, not the Merge User API.** MoEngage's Merge User API (`merge_data: [{ merged_user, retained_user }]`) is explicitly documented as non-functional in a workspace with Identity Resolution enabled — and Identity Resolution is already this workspace's mechanism for `companyPingIdentifier`/`companyPersonalIdentifier` (Decision 20). The only merge path available is Identity Resolution's own Cross-Profile Identifier Matching: when two profiles share a value on any active identifier, MoEngage merges them automatically, with no separate API call.
 27. **Resolved: the existing (pre-Analytical-ID) profile's `customer_id` is already known today — `"company_rim:{companyRim}"`.** This is already the identifier every other MoEngage-facing feature built on top of this customer uses to address them today — not an opaque or unknown legacy ID. So for every existing customer, Customer Mgmt Service already holds, today, the exact identity components (`companyRim`, and `personalRim`/`pingUsername`) needed to reconstruct that old profile's identity — without that customer needing to do anything new (log in, re-onboard, etc.) first.
-28. **Resolved: migration mechanism is "seed, then switch" — two Track User calls, no new identifier slot.** Reuses the two identifiers Decision 20 already activates (`companyPingIdentifier`, `companyPersonalIdentifier`) — see the diagram in § 2 for the exact payloads:
+28. **Resolved: migration mechanism is "seed, then switch" — two Track User calls, no new identifier slot.** Reuses the two identifiers Decision 20 already activates (`companyPingIdentifier`, `companyPersonalIdentifier`) — see § 2.10 for the approach summary:
     - **Seed** — one Track User call addressed by the customer's *old* `customer_id`, with `attributes` carrying the same `companyPingIdentifier`/`companyPersonalIdentifier` value that will later be computed for their `analyticalId` profile (same `companyRim`/`personalRim`/`pingUsername`, same deterministic encryption key as Decision 6/7/20). Because this call resolves to exactly one existing profile via `customer_id`, MoEngage treats it as a Partial Identifier Payload — a plain attribute update, no merge evaluated yet.
     - **Switch** — the Analytical ID draft's own, already-designed push (Decision 17/20): `customer_id: analyticalId`, same identifier values in `attributes`. This time the value already exists on the seeded old profile, so Cross-Profile Identifier Matching (Decision 26) fires automatically and merges the two profiles — no dedicated migration API call on MoEngage's side at all.
     - With the default profile retention tiebreaker (*Latest Last Seen*), the incoming Switch request — the most recent activity — wins: the old profile's full event history and attributes transfer onto the surviving profile, now keyed by `analyticalId`, and the old `customer_id` is retired.
