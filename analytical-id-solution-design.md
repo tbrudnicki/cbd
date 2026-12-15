@@ -6,7 +6,11 @@ Customer Management Service exposes a new endpoint that takes a **device ID** an
 
 **Device ID.** An app-installation identifier, not a persistent hardware ID — iOS `identifierForVendor` (resets if all vendor apps are deleted), or on Android/cross-platform a Firebase Installation ID / app-generated UUID (allocated fresh per install, not read from durable OS storage). Confirmed not cached: regenerated per install, so **uninstall + reinstall = new device ID**, conflicting with "stable for the whole lifecycle" — see Decisions.
 
-**JWT claims.** Once authenticated, the JWT (signature/expiry already validated upstream at IPIM) carries `pingUsername`, `companyRim`, and `personalRim` directly as claims — for a team member, `personalRim` is empty/null. This means a complete, NOT-NULL-satisfying `AnalyticalIdFinal` row can be minted straight from the JWT alone, with no detour through `AnalyticalIdStaging`, whenever no `analyticalId` is linked yet for that `pingUsername` (see Decision 17).
+**JWT claims — two shapes.** Once authenticated, the JWT (signature/expiry already validated upstream at IPIM) always carries `pingUsername` and a `role` claim; `companyRim`/`personalRim` depend on which of two shapes is in play (see Decision 33):
+- **Onboarding-role JWT** (`role: ONBOARDING`) — issued at Ping profile creation (§2.6), before any company exists. Carries `pingUsername` only; no `companyRim`/`personalRim`.
+- **Day-to-day-role JWT** (`role: OWNER` for a promoted owner, or the team-member equivalent) — issued once the BPMN process in §2.7 transforms the role. Carries `pingUsername`, `companyRim`, `personalRim` (`personalRim` empty/null for a team member).
+
+A complete, NOT-NULL-satisfying `AnalyticalIdFinal` row can be minted straight from a day-to-day-role JWT alone, with no detour through `AnalyticalIdStaging`, whenever no `analyticalId` is linked yet for that `pingUsername` (see Decision 17) — this never applies to an onboarding-role JWT, which has no `companyRim` to mint with.
 
 **MoEngage identifiers beyond `customer_id`.** Besides `customer_id` (= `analyticalId`), two additional values are configured as MoEngage [Identity Resolution](https://www.moengage.com/docs/user-guide/data/user-data/unified-identity-identity-resolution) identifiers — not plain `attributes` — so MoEngage can recognize/match the same company or person independently of `analyticalId`. See Decision 20 for their construction and the two creation paths (`link-company-details` promotion, and the shared endpoint's JWT-branch generation) that send them.
 
@@ -40,9 +44,57 @@ Every scenario from `scenarios.md`, mapped to the `analyticalId` outcome it prod
 | 6 | Onboarding user logs in from a different `deviceId` (mismatch is expected/acceptable — Decision 2) | `RETURN_EXISTING` | 2.4 |
 | 7a | Team member logs in for the first time (no entry yet for `pingUsername`) | `RETURN_NEW` | 2.4 (see also 2.9) |
 | 7b | User (owner or team member) logs in again (entry already exists for `pingUsername`) | `RETURN_EXISTING` | 2.4 |
+| 8 | Day-to-day-role JWT presented, record still in `AnalyticalIdStaging` (promotion race, §2.7 steps 4→6) | anomaly — error, contract TBD | 2.4 (see Decision 35) |
+| 9 | Onboarding-role JWT presented, no `AnalyticalIdStaging` row found | anomaly — error, contract TBD | 2.4 (see Decision 35) |
 
 **Assumptions flagged for confirmation:**
 - Scenario 3 doesn't actually mint or return an `analyticalId` — the no-JWT endpoint rejects it outright (`401`) rather than returning `RETURN_NEW`/`RETURN_EXISTING`; the caller is expected to re-authenticate and retry through the JWT endpoint (2.4), which then resolves to `RETURN_EXISTING`.
+
+### Data model: `AnalyticalIdStaging` vs `AnalyticalIdFinal`
+
+Two physical tables back every diagram in this section — see Decision 3 for the full field list and NOT NULL rules. The ER diagram below shows both schemas side by side; the state diagram shows how a row moves between them — or, for a team member or edge-case owner, is created directly in `AnalyticalIdFinal` with no Staging detour at all (Decision 17).
+
+::: mermaid
+erDiagram
+    AnalyticalIdStaging {
+        string analyticalId PK
+        string deviceId
+        string pingUsername "nullable until link-ping-profile"
+        string pingUsernameEncrypted "nullable"
+        string leadId "nullable until link-lead"
+        string leadIdEncrypted "nullable"
+        string status "IN_PROGRESS or ONBOARDING_FAILED"
+    }
+    AnalyticalIdFinal {
+        string analyticalId PK
+        string companyRim "NOT NULL"
+        string companyRimEncrypted "NOT NULL"
+        string pingUsername "NOT NULL"
+        string pingUsernameEncrypted "NOT NULL"
+        string deviceId "nullable, null for team member"
+        string leadId "nullable, null for team member"
+        string leadIdEncrypted "nullable, null for team member"
+        string personalRim "nullable, null for team member"
+        string personalRimEncrypted "nullable, null for team member"
+        string firstName "nullable pending Decision 24"
+        string email "nullable pending Decision 24"
+        string emailEncrypted "nullable pending Decision 24"
+    }
+    AnalyticalIdStaging ||--o| AnalyticalIdFinal : "promotion, Decision 13 (row moved, not copied)"
+:::
+
+::: mermaid
+stateDiagram-v2
+    [*] --> Staging_Anonymous: POST /v1/analytical-id, no JWT (2.3)
+    Staging_Anonymous --> Staging_LeadLinked: link-lead (2.5)
+    Staging_LeadLinked --> Staging_PingLinked: link-ping-profile (2.6)
+    Staging_PingLinked --> Final: link-company-details (2.7) — promotion
+    Staging_LeadLinked --> Staging_Failed: onboarding-failed (2.8)
+    Staging_PingLinked --> Staging_Failed: onboarding-failed (2.8)
+    [*] --> Final: JWT-branch generation, no Staging detour (Decision 17)
+    Final --> [*]
+    Staging_Failed --> [*]
+:::
 
 ## 2.3 Sequence diagram — Get Analytical ID without JWT (pre-login onboarding init)
 
@@ -80,7 +132,7 @@ end
 
 ## 2.4 Sequence diagram — Get Analytical ID with JWT (logged in)
 
-The same `POST /v1/analytical-id` endpoint, called once the caller is authenticated — owner or team member. `deviceId` is still sent (the client always has one) but only stored for audit; the lookup itself uses `pingUsername` from the JWT claim, via `AnalyticalIdLookup` — so it doesn't matter whether the row belongs to an owner still mid-onboarding, a promoted owner, or a team member. This call can happen any time after login — first team-member login, a returning owner reopening the app, and so on — independent of the onboarding-linking flow described in the sections below.
+The same `POST /v1/analytical-id` endpoint, called once the caller is authenticated — owner (onboarding-role or day-to-day-role JWT) or team member. `deviceId` is still sent (the client always has one) but only stored for audit. The lookup is routed by the JWT's `role` claim rather than blindly querying the Staging ∪ Final union view (see Decision 34): an onboarding-role JWT only ever resolves against `AnalyticalIdStaging`, a day-to-day-role JWT against `AnalyticalIdFinal` first, with `AnalyticalIdStaging` checked only as a fallback to distinguish a legitimate first-generation case from the promotion-race case covered by Decision 35. This call can happen any time after login — first team-member login, a returning owner mid-onboarding reopening the app, a returning owner post-promotion, and so on — independent of the onboarding-linking flow described in the sections below.
 
 ::: mermaid
 sequenceDiagram
@@ -95,35 +147,54 @@ participant kv as Azure Key Vault
 front ->> backend: POST /v1/analytical-id { deviceId, JWT }<br>(logged in — owner or team member)
 
 note over backend: JWT validity/signature already<br>checked upstream (IPIM) — not this service's concern
-note over store: lookup queries AnalyticalIdLookup —<br>a view unioning Staging ∪ Final (see Decision 3)
 
-backend ->> backend: pingUsername, companyRim, personalRim<br>= extract claims from JWT (personalRim empty for team member)
-backend ->> store: lookup analyticalId by pingUsername
-alt found
-    store -->> backend: analyticalId
-    backend -->> front: 200 { analyticalId, isNew: false }
-else not found
-    note over backend: no Staging detour needed — JWT already carries<br>companyRim (NOT NULL) and personalRim (see Decision 17)
-    backend ->> backend: generate new analyticalId
+backend ->> backend: pingUsername, role, companyRim, personalRim<br>= extract claims from JWT (companyRim/personalRim absent when<br>role = ONBOARDING, personalRim empty for team member — see Decision 33)
 
-    note over backend: sourcing firstName/email for the new profile — see Decision 24
-    backend ->> ent: GET /v1/team-members?companyRim={companyRim}<br>(exact contract TBD)
-    ent -->> backend: team members list
-    backend ->> backend: find entry where pingUsername == JWT's pingUsername<br>→ firstName, email
+alt role == ONBOARDING
+    note over store: AnalyticalIdStaging only — an onboarding-role JWT<br>only exists once link-ping-profile wrote this row (see Decision 34)
+    backend ->> store: lookup AnalyticalIdStaging by pingUsername
+    alt found
+        store -->> backend: analyticalId (Staging-shaped — companyRimEncrypted/<br>personalRimEncrypted null, status per Staging row)
+        backend -->> front: 200 { analyticalId, isNew: false, status }
+    else not found
+        note over backend: anomaly — Ping profile exists in IDP but no<br>Staging row here — flag, don't silently 200 (see Decision 35)
+        backend -->> front: error (contract TBD — see Decision 35)
+    end
+else role == OWNER or team-member (day-to-day)
+    note over store: AnalyticalIdFinal first (see Decision 34)
+    backend ->> store: lookup AnalyticalIdFinal by pingUsername
+    alt found in Final
+        store -->> backend: analyticalId
+        backend -->> front: 200 { analyticalId, isNew: false }
+    else not found in Final
+        backend ->> store: lookup AnalyticalIdStaging by pingUsername
+        alt found in Staging
+            note over backend: anomaly — role already transformed to day-to-day<br>but promotion (link-company-details) hasn't run yet (see Decision 35).<br>Narrow window, mitigated but not eliminated by session<br>invalidation on role transform (see Decision 36)
+            backend -->> front: error (contract TBD — see Decision 35)
+        else not found anywhere
+            note over backend: legitimate generate path — team member first login,<br>or edge-case owner with no analyticalId yet (see Decision 17)
+            backend ->> backend: generate new analyticalId
 
-    note over backend: encryption key cached in-process since first fetch<br>(see Decision 12) — Key Vault call only on cache miss
-    backend ->> kv: get encryption key
-    kv -->> backend: key material
-    backend ->> backend: companyRimEncrypted = encrypt(companyRim, key)<br>personalRimEncrypted = encrypt(personalRim, key) if present<br>pingUsernameEncrypted = encrypt(pingUsername, key)<br>emailEncrypted = encrypt(email, key) [deterministic]
-    backend ->> backend: companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted if personalRim present<br>(not stored — see Decision 20)
+            note over backend: sourcing firstName/email for the new profile — see Decision 24
+            backend ->> ent: GET /v1/team-members?companyRim={companyRim}<br>(exact contract TBD)
+            ent -->> backend: team members list
+            backend ->> backend: find entry where pingUsername == JWT's pingUsername<br>→ firstName, email
 
-    backend ->> store: INSERT INTO AnalyticalIdFinal (pingUsername, pingUsernameEncrypted, deviceId,<br>companyRim, companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, email, emailEncrypted, analyticalId)
-    store -->> backend: ack
+            note over backend: encryption key cached in-process since first fetch<br>(see Decision 12) — Key Vault call only on cache miss
+            backend ->> kv: get encryption key
+            kv -->> backend: key material
+            backend ->> backend: companyRimEncrypted = encrypt(companyRim, key)<br>personalRimEncrypted = encrypt(personalRim, key) if present<br>pingUsernameEncrypted = encrypt(pingUsername, key)<br>emailEncrypted = encrypt(email, key) [deterministic]
+            backend ->> backend: companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted if personalRim present<br>(not stored — see Decision 20)
 
-    backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPingIdentifier, companyPersonalIdentifier,<br>u_fn: firstName, emailEncrypted } }<br>(companyPersonalIdentifier omitted for a team member)
-    moe -->> backend: 200 { status: "success" }
+            backend ->> store: INSERT INTO AnalyticalIdFinal (pingUsername, pingUsernameEncrypted, deviceId,<br>companyRim, companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, email, emailEncrypted, analyticalId)
+            store -->> backend: ack
 
-    backend -->> front: 201 { analyticalId, isNew: true }
+            backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPingIdentifier, companyPersonalIdentifier,<br>u_fn: firstName, emailEncrypted } }<br>(companyPersonalIdentifier omitted for a team member)
+            moe -->> backend: 200 { status: "success" }
+
+            backend -->> front: 201 { analyticalId, isNew: true }
+        end
+    end
 end
 :::
 
@@ -232,7 +303,7 @@ note over OT : Upload documents to EDMS
 note over OT : Updage OPCRM
 note over OT : Update ping role ONBOARDING to OWNER 
 note over OT : Update Intuition
-OT ->> backend : POST /v1/analytical-id/owner/link-company-details {leadId, companyRim, personalRim,<br>email, firstName}
+OT ->> backend : POST /v1/analytical-id/owner/link-company-details {leadId, companyRim, personalRim,<br>email, firstName, lastName, userRole, preferredLanguage,<br>licensingAuthorityName, subscriptionPlan, businessActivity, marketingConsent}
 
 note over store: Promotion target — see Decision 3/13:<br>AnalyticalIdStaging (pre-company) → AnalyticalIdFinal (promoted)
 backend ->> store: lookup AnalyticalIdStaging entry by leadId
@@ -259,11 +330,11 @@ else found in Staging
         backend ->> backend: companyPersonalIdentifier = companyRimEncrypted + "/" + personalRimEncrypted<br>companyPingIdentifier = companyRimEncrypted + "/" + pingUsernameEncrypted<br>(not stored — see Decision 20)
 
         note over backend,store: Promotion — single transaction
-        backend ->> store: INSERT INTO AnalyticalIdFinal (analyticalId, deviceId,<br>pingUsername, pingUsernameEncrypted, leadId, leadIdEncrypted, companyRim,<br>companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, email, emailEncrypted)
+        backend ->> store: INSERT INTO AnalyticalIdFinal (analyticalId, deviceId,<br>pingUsername, pingUsernameEncrypted, leadId, leadIdEncrypted, companyRim,<br>companyRimEncrypted, personalRim, personalRimEncrypted,<br>firstName, lastName, email, emailEncrypted,<br>userRole, preferredLanguage, licensingAuthorityName,<br>subscriptionPlan, businessActivity, marketingConsent)
         backend ->> store: DELETE FROM AnalyticalIdStaging WHERE analyticalId
         store -->> backend: ack (promotion committed)
 
-        backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPersonalIdentifier, companyPingIdentifier,<br>u_fn: firstName, emailEncrypted } }
+        backend ->> moe: POST /customer/{app_id} { type: "customer",<br>customer_id: analyticalId,<br>attributes: { companyRimEncrypted, personalRimEncrypted,<br>companyPersonalIdentifier, companyPingIdentifier,<br>u_fn: firstName, u_ln: lastName, emailEncrypted,<br>userRole, preferredLanguage, licensingAuthorityName,<br>subscriptionPlan, businessActivity, marketingConsent } }
         moe -->> backend: 200 { status: "success" }
 
         backend -->> OT: 200 { analyticalId, linked: true }
@@ -387,10 +458,11 @@ All endpoints below live on Customer Mgmt Service, under `/v1/analytical-id`. Ev
 
 **Input**
 - `deviceId` (string, required — stored for audit, not used for lookup)
-- JWT (required; claims used: `pingUsername`, `companyRim`, `personalRim` — `personalRim` empty for a team member)
+- JWT (required; claims used: `pingUsername`, `role`, `companyRim`, `personalRim` — the latter two are absent on an onboarding-role JWT and only present on a day-to-day-role JWT, `personalRim` empty for a team member — see Decision 33)
 
 **Output**
-- `200` / `201` — `analyticalId`, `isNew`. `companyRimEncrypted` and `pingUsernameEncrypted` are populated the moment `isNew: true` (freshly generated); `personalRimEncrypted` likewise, or `null` for a team member. `firstName`/`emailEncrypted` are also populated on `isNew: true`, sourced from an Entitlement Service lookup rather than the request itself (Decision 24). `leadIdEncrypted` is always `null` on this path — this call never carries a `leadId`. `status: "ACTIVE"` (an `AnalyticalIdFinal` row has no failed state). The MoEngage push on `isNew: true` also sends `companyPingIdentifier` always, `companyPersonalIdentifier` only when not a team member (Decision 20), and `u_fn`/`emailEncrypted` (Decision 23).
+- `200` / `201` — `analyticalId`, `isNew`. For a day-to-day-role JWT resolved against `AnalyticalIdFinal`: `companyRimEncrypted` and `pingUsernameEncrypted` are populated the moment `isNew: true` (freshly generated); `personalRimEncrypted` likewise, or `null` for a team member. `firstName`/`emailEncrypted` are also populated on `isNew: true`, sourced from an Entitlement Service lookup rather than the request itself (Decision 24). `leadIdEncrypted` is always `null` on this path — this call never carries a `leadId`. `status: "ACTIVE"` (an `AnalyticalIdFinal` row has no failed state). The MoEngage push on `isNew: true` also sends `companyPingIdentifier` always, `companyPersonalIdentifier` only when not a team member (Decision 20), and `u_fn`/`emailEncrypted` (Decision 23). For an onboarding-role JWT resolved against `AnalyticalIdStaging`: `companyRimEncrypted`/`personalRimEncrypted` are `null`, `isNew` is always `false`, and `status` reflects the Staging row's own status (`"ACTIVE"` or `"ONBOARDING_FAILED"`) — no MoEngage push happens on this path.
+- error (contract TBD, see Decision 35) — either an onboarding-role JWT with no matching `AnalyticalIdStaging` row, or a day-to-day-role JWT whose row is still in `AnalyticalIdStaging` (promotion hasn't run yet). Neither case returns a plain `200`/`201`.
 
 ### `POST /v1/analytical-id/owner/link-lead`
 
@@ -422,9 +494,16 @@ All endpoints below live on Customer Mgmt Service, under `/v1/analytical-id`. Ev
 - `personalRim` (string, optional)
 - `email` (string, required)
 - `firstName` (string, required)
+- `lastName` (string, required)
+- `userRole` (string, required — e.g. `OWNER`/`TEAM_MEMBER` plus a more specific application role where applicable)
+- `preferredLanguage` (string, required — `English`/`Arabic`)
+- `licensingAuthorityName` (string, required — e.g. Dubai Economy and Tourism, DMCC, IFZA)
+- `subscriptionPlan` (string, required — per UP by CBD's configured plans, e.g. Basic/Plus/Premium)
+- `businessActivity` (string, optional — "as available in the bank's records", see Decision 37)
+- `marketingConsent` (string/boolean, required — latest aggregate consent status, distinct from the granular `emailMarketingConsent`/`mobileMarketingConsent` already captured at `link-lead`, see Decision 37)
 
 **Output**
-- `200` — `analyticalId`, `linked: true`, now with `companyRimEncrypted`/`personalRimEncrypted`/`emailEncrypted`/`firstName` populated (promotion to `AnalyticalIdFinal` just happened) and `leadIdEncrypted`/`pingUsernameEncrypted` carried over. `status: "ACTIVE"`. Returned unchanged on an idempotent repeat call for an already-promoted `leadId` (Decision 13). The MoEngage push on this call also sends `companyPersonalIdentifier`, `companyPingIdentifier` (Decision 20), and `u_fn`/`emailEncrypted` (Decision 23).
+- `200` — `analyticalId`, `linked: true`, now with `companyRimEncrypted`/`personalRimEncrypted`/`emailEncrypted`/`firstName` populated (promotion to `AnalyticalIdFinal` just happened) and `leadIdEncrypted`/`pingUsernameEncrypted` carried over. `status: "ACTIVE"`. Returned unchanged on an idempotent repeat call for an already-promoted `leadId` (Decision 13). The MoEngage push on this call also sends `companyPersonalIdentifier`, `companyPingIdentifier` (Decision 20), `u_fn`/`emailEncrypted` (Decision 23), and `u_ln`/`userRole`/`preferredLanguage`/`licensingAuthorityName`/`subscriptionPlan`/`businessActivity`/`marketingConsent` (Decision 37).
 - `404` — `{ error: "unknown leadId" }` (no envelope).
 - `409` — `{ error: "ping profile not yet linked — cannot complete onboarding" }` (no envelope — `pingUsername` isn't set yet on the Staging row, see Decision 19).
 
@@ -448,7 +527,7 @@ _(link to swagger)_
 2. **Resolved: a mismatch between `deviceId` and the JWT's `pingUsername` is acceptable — no cross-check, flagging, or logging needed.** `deviceId` is only crucial during the initial, pre-login stages of onboarding (Decision 9's no-JWT branch), where it's the sole identity available before any `pingUsername` link exists. Once a JWT is present, `pingUsername` is authoritative for identity and lookup; `deviceId` is stored only for audit and is correctly ignored for matching purposes (Decision 9). A device already linked to a different `pingUsername` than the one in the JWT (e.g. a shared or re-sold device, or simply a reinstall post-login) is expected and not treated as an anomaly.
 3. **Resolved: two physical tables — `AnalyticalIdStaging` and `AnalyticalIdFinal` — plus a read-only union view.** Motivation: owner onboarding fills in fields gradually (`deviceId` → `leadId` → `pingUsername` → `companyRim`), while a team member's row gets everything at once on creation. Splitting the model this way gives both paths the same complete-row shape.
    - **`AnalyticalIdStaging`** — owner-onboarding only, holds data collected before a company exists: `analyticalId` (PK), `deviceId`, `pingUsername`, `pingUsernameEncrypted`, `leadId`, `leadIdEncrypted`, the four consent fields, `status` (`IN_PROGRESS` | `ONBOARDING_FAILED`). Written by the no-JWT branch of `POST /v1/analytical-id`, `link-lead`, `link-ping-profile` — a row here never has `companyRim`, by definition. `pingUsernameEncrypted` is written by `link-ping-profile`, same transaction as the plain `pingUsername` (Decision 20).
-   - **`AnalyticalIdFinal`** — the "real customer" table. `analyticalId` (PK), `companyRim`/`companyRimEncrypted` and `pingUsername`/`pingUsernameEncrypted` are **NOT NULL** — guaranteed present for every row regardless of how it got there. `deviceId`, `leadId`/`leadIdEncrypted`, `personalRim`/`personalRimEncrypted` stay nullable: populated for owner-origin rows (carried over at promotion, item 13), left `NULL` for team-member-origin rows (item 14). `firstName`/`email`/`emailEncrypted` (Decision 23/24) are intended NOT NULL under normal operation — both creation paths are expected to always supply them — but stay nullable pending Decision 24's open no-match question.
+   - **`AnalyticalIdFinal`** — the "real customer" table. `analyticalId` (PK), `companyRim`/`companyRimEncrypted` and `pingUsername`/`pingUsernameEncrypted` are **NOT NULL** — guaranteed present for every row regardless of how it got there. `deviceId`, `leadId`/`leadIdEncrypted`, `personalRim`/`personalRimEncrypted` stay nullable: populated for owner-origin rows (carried over at promotion, item 13), left `NULL` for team-member-origin rows (item 14). `firstName`/`email`/`emailEncrypted` (Decision 23/24) are intended NOT NULL under normal operation — both creation paths are expected to always supply them — but stay nullable pending Decision 24's open no-match question. `lastName`, `userRole`, `preferredLanguage`, `licensingAuthorityName`, `subscriptionPlan`, `businessActivity`, `marketingConsent` (Decision 37) are additional nullable columns, populated only at `link-company-details` promotion — not yet sourced for the JWT-branch generation path (team member / edge-case owner).
    - **`AnalyticalIdLookup` (view)** — `SELECT ... FROM AnalyticalIdStaging UNION ALL SELECT ... FROM AnalyticalIdFinal`. Every *read* in this document (lookup by `deviceId`, `pingUsername`, or `leadId`) queries this view, never a table directly — a given key is never live in both tables at once, since promotion (item 13) is a single transaction that moves a row, not copies it. Only the staging-phase writes (the no-JWT branch of `POST /v1/analytical-id`, `link-lead`, `link-ping-profile`) and the final-phase writes (promotion, JWT-branch generation) target an underlying table directly.
 4. **Resolved: `MoEngage customer_id = analyticalId`, and every Track User call uses `update_existing_only: false` (the default).** Per MoEngage's docs: "if the `customer_id` does not exist, a new user is created with the attributes or events" (Data API request body) — this holds for *any* Data API call, Track User or Track Event alike. This matters because the mobile app's own MoEngage SDK may fire an `identifyUser`/event call tied to `analyticalId` right after the anonymous `deviceId`-only generation step, asynchronously from this backend's own Track User calls — so there's no reliable way to know, from MoEngage's internal processing order, which call actually arrives first. `update_existing_only: false` is idempotent either way (creates if missing, updates if present), so it applies unconditionally to every Track User call in every diagram — no call in this document should ever pass `update_existing_only: true`.
 5. **Scope of "all attributes" sent to MoEngage.** Confirm exactly which fields go in that call — just the consent fields shown (`leadId` itself is no longer sent, per item 6), or the full attribute set accumulated on the local analyticalId entry so far? Either way, apply the no-internal-identifiers rule in item 6 to whatever's added.
@@ -517,6 +596,13 @@ Every field this document ever pushes into a MoEngage customer profile, collecte
 | `personalRimEncrypted` | `personalRim` | encrypted (custom attribute) | No | same two paths; `null`/omitted for a team member | 6, 7, 14 |
 | `emailEncrypted` | `email` | encrypted (custom attribute) | No | `link-company-details` promotion; JWT-branch generation | 23 |
 | `u_fn` | `firstName` | plain (MoEngage standard attribute) | No | same two paths | 23 |
+| `u_ln` | `lastName` | plain (MoEngage standard attribute) | No | `link-company-details` promotion only | 37 |
+| `userRole` | `userRole` (request param) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
+| `preferredLanguage` | `preferredLanguage` (request param) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
+| `licensingAuthorityName` | `licensingAuthorityName` (request param) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
+| `subscriptionPlan` | `subscriptionPlan` (request param) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
+| `businessActivity` | `businessActivity` (request param, nullable) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
+| `marketingConsent` | `marketingConsent` (request param) | plain (custom attribute) | No | `link-company-details` promotion only | 37 |
 | `emailMarketingConsent` / `emailMarketingConsentTimestamp` | consent fields from `link-lead` | plain (custom attributes) | No | `link-lead` | 5 |
 | `mobileMarketingConsent` / `mobileMarketingConsentTimestamp` | consent fields from `link-lead` | plain (custom attributes) | No | `link-lead` | 5 |
 
@@ -567,6 +653,28 @@ With no Rule 1 configured and the default Rule 2 (*Latest Last Seen*), the **Swi
     - **Rate limits specific to merge-triggering requests.** Confirm whether a request expected to trigger a profile merge has different rate/batching guidance than the standard Bulk Import/Track User limits in § 6 References.
 31. **Open — carried over from § 2's "Get Analytical ID without JWT" diagram:** exact error/race handling for the decide-emit-or-return flow (e.g. two concurrent calls for the same new `deviceId`, both finding no existing row and racing to insert) is flagged on that diagram but not yet designed.
 32. **Open — carried over from the `onboarding-failed` endpoint:** should its `200` response also carry the full Response payload envelope, for consistency with every other call in § Endpoints, instead of just `{ analyticalId, deleted: true }`? Not yet decided.
+33. **Resolved: the JWT has two distinct shapes depending on role — refining Decision 9's "pingUsername, companyRim, personalRim" claim list, which only ever held for one of them.** An **onboarding-role JWT** (issued at Ping profile creation, §2.6, before any company exists) carries `pingUsername` only — no `companyRim`/`personalRim`, since the company doesn't exist yet. A **day-to-day-role JWT** (issued once the BPMN process in §2.7 transforms the role) carries `pingUsername`, `companyRim`, `personalRim` (`personalRim` empty for a team member) — this is the shape the Introduction and Decision 9 originally described. Both shapes also carry a `role` claim, which §2.4's lookup now reads to pick its branch (Decision 34). Open: confirm the exact claim name and its values (`ONBOARDING` / `OWNER` / team-member equivalent) with whoever owns IPIM's token issuance.
+34. **Resolved: §2.4's lookup is routed by the JWT's `role` claim instead of querying the `AnalyticalIdLookup` union view blindly.** `role == ONBOARDING` → query `AnalyticalIdStaging` directly — an onboarding-role JWT only exists once `link-ping-profile` has already written that row (Decision 3), so Staging is the only table it can ever resolve against. `role` = day-to-day → query `AnalyticalIdFinal` first; fall back to `AnalyticalIdStaging` only if not found there, specifically to distinguish Decision 17's legitimate generate-path (team member first login, or the edge-case owner) from the promotion-race case in Decision 35. `AnalyticalIdLookup` (the union view, Decision 3) stays in use everywhere else in this document — §2.3's anonymous lookup, and the `leadId`/`deviceId` lookups in §2.5–2.8 — this change is scoped to §2.4 only.
+35. **Open — two anomaly conditions surfaced by Decision 34's branching, and their error contract.** Both indicate a disagreement between IPIM's view of the user's role and Customer Mgmt Service's own data, rather than a normal lookup/generate outcome, and neither should be handled silently (returned as a plain `200`/`201` as if nothing were wrong):
+    - **Onboarding-role JWT, no `AnalyticalIdStaging` row found.** `link-ping-profile` is a structural prerequisite for this JWT to exist at all, so a missing row means the record was lost, never written, or the claim/lookup is wrong.
+    - **Day-to-day-role JWT, row still in `AnalyticalIdStaging`.** The role transform (§2.7, step 4) has already run, but the promotion step (`link-company-details`, §2.7 step 6) hasn't committed yet — a race between the two; see Decision 36 for why this window is considered narrow enough not to need a tolerance/grace-period mechanism.
+
+    Not yet decided: the exact HTTP status/error body returned to the caller for either condition, and whether either should also trigger an alert/log beyond the API response — both systems disagreeing about onboarding state seems alert-worthy, in the same spirit as the `onboarding-failed`-after-promotion race already flagged as Open in Decision 13.
+36. **Resolved: no tolerance/grace-period window is being designed for Decision 35's second condition (day-to-day-role JWT, row still in Staging).** The gap between the BPMN's role-transform step and its promotion step (§2.7, steps 4→6) is real but narrow, and is already indirectly mitigated by an existing, separate behavior: all active sessions are ended when the role is updated. This doesn't make the window exactly zero — a very fast re-authentication could in theory still land before promotion commits — but it changes the race from "any already-valid session can hit it" to "only a brand-new re-authentication racing the remaining BPMN steps can," which is accepted as narrow enough not to need a timestamp- or retry-based grace period.
+37. **Resolved: seven new profile attributes join the MoEngage push at `link-company-details` (§2.7), used for segmentation/personalization rather than identity linkage — sent plain, matching the `firstName`/Decision 23 pattern, not encrypted like `companyRim`/`personalRim`/`pingUsername`/`email`.**
+    - `lastName` → MoEngage standard attribute `u_ln` (Last Name), same treatment as `firstName`/`u_fn`.
+    - `userRole` (Business Owner / Team Member, plus a more specific application role where applicable) → custom attribute, enables role-based segmentation.
+    - `preferredLanguage` (English/Arabic) → custom attribute, drives campaign/push-notification language targeting.
+    - `licensingAuthorityName` (e.g. Dubai Economy and Tourism, DMCC, IFZA) → custom attribute.
+    - `subscriptionPlan` (Basic/Plus/Premium, per UP by CBD's configured plans) → custom attribute.
+    - `businessActivity` (as available in the bank's records) → custom attribute; kept nullable, since the source phrasing ("as available") suggests it isn't always known.
+    - `marketingConsent` (Yes/No, latest/aggregate status) → custom attribute. Distinct from the granular `emailMarketingConsent`/`mobileMarketingConsent` booleans already captured at `link-lead` (Decision 5/§2.5), which are unchanged. Open: whether this aggregate field should be derived from those two or is separately sourced — not yet confirmed.
+
+    All seven are persisted as new nullable columns on `AnalyticalIdFinal` (Decision 3), written eagerly at the same `INSERT` that performs promotion (Decision 11's pattern), and added as new input parameters on `link-company-details` only — Open Text is expected to supply them from upstream systems (OPCRM/Phoenix/bank records) at the same point it already supplies `companyRim`/`personalRim`/`email`/`firstName`.
+
+    **Deliberately excluded — deferred to a future lazy-creation path:** `Latest App Version` and `Latest SDK Version` are not added here. Both are mobile-app-session-derived values with no natural source in Open Text's company-creation BPMN; sourcing them is deferred to whichever mechanism ends up lazily creating/enriching a MoEngage profile for an already-onboarded customer (see §2.10's seed-then-switch migration, or a similar future lazy-enrichment path) — not yet designed.
+
+    Open: whether these seven attributes should also join the Response payload envelope (§3) for consistency with `firstName`/`emailEncrypted` already being there, and whether any should extend to the JWT-branch generation path (team member / edge-case owner) — neither addressed here, since this item is scoped to `link-company-details` only, per request.
 
 # 6. References
 
